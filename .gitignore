@@ -1,0 +1,15 @@
+data/*
+!data/catalog_app.parquet
+
+__pycache__/
+*.pyc
+.venv/
+.env
+.DS_Store
+.streamlit/secrets.toml
+.pytest_cache/
+tests/__pycache__/
+
+/model_artifacts/*.pt
+/model_artifacts/user_embeddings.npy
+/model_artifacts/seen_csr.npz

@@ -1,0 +1,41 @@
+{
+  "selected_on": "mean validation NDCG@10 across seeds",
+  "multi_seed_evaluated": false,
+  "sampling_selected_on_validation": "adaptive",
+  "selected_dim": 64,
+  "configs": {
+    "uniform": {
+      "sampling": "uniform",
+      "dim": 64,
+      "lr": 0.03,
+      "reg": 0.0025,
+      "rank_lambda": 500.0,
+      "train_threshold": 4.0
+    },
+    "adaptive": {
+      "sampling": "adaptive",
+      "dim": 64,
+      "lr": 0.01,
+      "reg": 0.0025,
+      "rank_lambda": 500.0,
+      "train_threshold": 3.5
+    }
+  },
+  "selected_epoch": {
+    "uniform": 35,
+    "adaptive": 50
+  },
+  "checkpoint_files": {
+    "uniform": "bpr_letterboxd_uniform.pt",
+    "adaptive": "bpr_letterboxd_adaptive.pt"
+  },
+  "n_users": 19836,
+  "n_items": 4937,
+  "ground_truth_positive_threshold": 4.0,
+  "validation_selection_metric": "NDCG@10",
+  "run_profile": "standard",
+  "warm_user_test_not_cold_start_test": true,
+  "cold_start_evaluated_separately": true,
+  "cold_start_strategy_selected_on_validation": "adapted_embedding",
+  "data_source": "data"
+}

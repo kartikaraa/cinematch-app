@@ -1,0 +1,758 @@
+"""Cinematch | aplikasi rekomendasi film dari BPR-MF Letterboxd."""
+from __future__ import annotations
+import html
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pandas as pd
+import streamlit as st
+
+import re
+import json
+import requests
+from io import BytesIO
+from PIL import Image, ImageOps
+
+from bpr import ColdStartBPR, demo_recommend
+from catalog import load_catalog
+from styles import CSS
+import base64
+
+ROOT = Path(__file__).resolve().parent
+NAV = ('Rekomendasi','Jelajah','Favorit','Watchlist','Tentang Model')
+PAGE_SIZE = 15
+
+st.set_page_config(page_title='Cinematch', page_icon='🎞️', layout='wide', initial_sidebar_state='collapsed')
+st.markdown(CSS, unsafe_allow_html=True)
+
+@st.cache_data(show_spinner=False)
+def catalog_data():
+    return load_catalog(ROOT)
+
+@st.cache_resource(show_spinner=False)
+def load_model():
+    cat, demo = catalog_data()
+    emb_file = ROOT/'model_artifacts'/'item_embeddings.npy'
+    if demo or not emb_file.exists():
+        return None
+    return ColdStartBPR(cat,ROOT)
+
+try:
+    films, demo = catalog_data()
+    model = load_model()
+except Exception as e:
+    st.error(f'Data katalog atau model gagal dibaca: {e}')
+    st.stop()
+
+slugs = films['film_slug'].tolist()
+by_slug = films.set_index('film_slug',drop=False)
+ss = st.session_state
+ss.setdefault('favorites',set())
+ss.setdefault('watchlist',set())
+ss.setdefault('setup_done',False)
+ss.setdefault('editing',False)
+ss.setdefault('nav','Rekomendasi')
+ss.setdefault('explore_count',PAGE_SIZE)
+
+
+def display_title(f):
+    title = str(f["title"]).strip()
+    title = re.sub(
+        r"(?:\s*\((?:18|19|20|21)\d{2}\))+\s*$",
+        "",
+        title,
+    ).strip()
+
+    year = friendly_year(f["year"])
+
+    return f"{title} ({year})" if year else title
+
+
+def title_with_year(slug):
+    if slug not in by_slug.index:
+        return slug
+
+    return display_title(by_slug.loc[slug])
+
+
+def toggle(kind: str, slug: str):
+    current = set(ss[kind])
+    if slug in current:
+        current.remove(slug)
+    else:
+        current.add(slug)
+    ss[kind] = current
+
+
+def start_edit():
+    ss.editing = True
+    ss.fav_input = [s for s in slugs if s in ss.favorites]
+    ss.nav = 'Rekomendasi'
+
+
+def finish_setup():
+    choices = set(ss.get('fav_input',[]))
+    if len(choices) >= 3:
+        ss.favorites = choices
+        ss.setup_done = True
+        ss.editing = False
+
+
+def friendly_year(v) -> str:
+    return str(int(v)) if pd.notna(v) and 1800 < float(v) < 2200 else ''
+
+
+
+@st.cache_data(ttl=21600, max_entries=500, show_spinner=False)
+def fetch_poster(url: str) -> bytes | None:
+    """Ambil poster dan periksa apakah gambar valid."""
+    if not url.startswith(("https://", "http://")):
+        return None
+
+    try:
+        response = requests.get(
+            url,
+            timeout=(2, 6),
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; CineMatch/1.0)",
+                "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*",
+            },
+        )
+        response.raise_for_status()
+
+        content_type = response.headers.get(
+            "Content-Type", ""
+        ).lower()
+
+        if not content_type.startswith("image/"):
+            return None
+
+        if len(response.content) > 8 * 1024 * 1024:
+            return None
+
+        with Image.open(BytesIO(response.content)) as original:
+            cropped = ImageOps.fit(
+                ImageOps.exif_transpose(original).convert("RGB"),
+                (400, 600),
+                method=Image.Resampling.LANCZOS,
+            )
+
+            output = BytesIO()
+            cropped.save(
+                output,
+                format="JPEG",
+                quality=84,
+            )
+
+        return output.getvalue()
+
+    except (requests.RequestException, OSError, ValueError):
+        return None
+
+
+
+def film_visual(f: pd.Series):
+    raw_url = f.get("poster_url")
+
+    url = (
+        str(raw_url).strip()
+        if raw_url is not None and pd.notna(raw_url)
+        else ""
+    )
+
+    if url.startswith("//"):
+        url = "https:" + url
+
+    image_bytes = fetch_poster(url) if url else None
+
+    title = html.escape(display_title(f))
+    if image_bytes is not None:
+        encoded = base64.b64encode(
+            image_bytes
+        ).decode("utf-8")
+
+        poster_html = (
+            f'<img src="data:image/jpeg;base64,{encoded}" '
+            f'alt="{html.escape(display_title(f), quote=True)}">'
+        )
+    else:
+        poster_html = (
+            '<div class="poster-empty">'
+            f'<span>{title}</span>'
+            '</div>'
+        )
+
+    title_html = (
+        f'<div class="cm-film-title" style="min-height: 3.2rem;">'
+        f'{title}</div>'
+    )
+    st.markdown(
+        f"""
+        <div class="cm-film-visual">
+            <div class="cm-film-poster">
+                {poster_html}
+            </div>
+            {title_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def poster(f: pd.Series):
+    raw_url = f.get("poster_url", "")
+    url = str(raw_url).strip() if pd.notna(raw_url) else ""
+
+    if url.startswith("//"):
+        url = "https:" + url
+
+    image = fetch_poster(url) if url else None
+
+    if image:
+        st.image(
+            image,
+            width="stretch",
+        )
+    else:
+        safe_title = html.escape(str(f["title"]))
+
+        st.markdown(
+            f'<div class="poster-empty">'
+            f'<span>{safe_title}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def detail(f: pd.Series, key: str):
+    with st.popover("ⓘ", use_container_width=True):
+        st.markdown(f'### {html.escape(display_title(f))}')
+        subtitle = ""
+        if pd.notna(f["mean_rating"]):
+            subtitle = f'★ {float(f["mean_rating"]):.2f}'
+
+        if subtitle:
+            st.caption(subtitle)
+
+        genres = f.get("genres", [])
+        if genres:
+            st.write(", ".join(genres[:5]))
+
+        directors = f.get("directors", [])
+        if directors:
+            st.write(
+                "Sutradara: " + ", ".join(directors[:3])
+            )
+
+        cast = f.get("cast", [])
+        if cast:
+            st.write(
+                "Pemeran: " + ", ".join(cast[:5])
+            )
+
+        synopsis = str(
+            f.get("synopsis") or ""
+        ).strip()
+
+        if synopsis and synopsis.lower() not in {
+            "nan", "none"
+        }:
+            st.write(synopsis)
+
+def film_card(f: pd.Series, context: str):
+    slug = str(f["film_slug"])
+
+    with st.container(key=f"cm_card_{context}_{slug}"):
+
+        film_visual(f)
+
+        with st.container(
+            key=f"cm_actions_{context}_{slug}"
+        ):
+            a, b, c = st.columns(
+                3,
+                gap="small",
+            )
+
+            with a:
+                is_favorite = slug in ss.favorites
+
+                st.button(
+                    "♥" if is_favorite else "♡",
+                    key=f"f_{context}_{slug}",
+                    on_click=toggle,
+                    args=("favorites", slug),
+                    type="secondary",
+                    use_container_width=True,
+                    help=(
+                        "Hapus dari Favorit"
+                        if is_favorite
+                        else "Tambah ke Favorit"
+                    ),
+                )
+
+            with b:
+                is_watchlisted = slug in ss.watchlist
+
+                st.button(
+                    "✓" if is_watchlisted else "+",
+                    key=f"w_{context}_{slug}",
+                    on_click=toggle,
+                    args=("watchlist", slug),
+                    type="secondary",
+                    use_container_width=True,
+                    help=(
+                        "Hapus dari Watchlist"
+                        if is_watchlisted
+                        else "Tambah ke Watchlist"
+                    ),
+                )
+
+            with c:
+                detail(f, f"{context}_{slug}")
+
+
+def grid(
+    df: pd.DataFrame,
+    context: str,
+    count: int = 10,
+):
+    df = df.head(count)
+
+    if df.empty:
+        st.caption("Belum ada film untuk ditampilkan.")
+        return
+
+    for start in range(0, len(df), 5):
+        cols = st.columns(5, gap="medium")
+
+        batch = df.iloc[start:start + 5]
+
+        for col, (_, f) in zip(cols, batch.iterrows()):
+            with col:
+                film_card(f, context)
+
+
+def recommendation_page():
+    if ss.setup_done and len(ss.favorites) < 3:
+        ss.setup_done = False
+        ss.fav_input = [s for s in slugs if s in ss.favorites]
+    if len(ss.favorites) < 3 or not ss.setup_done or ss.editing:
+        st.title('Film favoritmu')
+        st.caption('Pilih minimal 3 film yang kamu suka')
+        if 'fav_input' not in ss:
+            ss.fav_input = [s for s in slugs if s in ss.favorites]
+        selected = st.multiselect('Cari film', options=slugs,
+                                  format_func=title_with_year,key='fav_input',
+                                  placeholder='Ketik judul film...')
+        st.caption(f'{len(selected)} film dipilih')
+        a,b = st.columns([1,4])
+        with a:
+            st.button('Lihat Rekomendasi' if not ss.setup_done else 'Simpan Preferensi',
+                      type='primary',use_container_width=True,disabled=len(selected)<3,
+                      on_click=finish_setup)
+        if ss.setup_done:
+            with b:
+                if st.button('Batal'):
+                    ss.editing=False
+                    st.rerun()
+        return
+
+    head, change = st.columns([4,1],vertical_alignment='center')
+    with head:
+        st.title('Rekomendasi untukmu')
+        st.caption('Berdasarkan film yang kamu sukai.')
+    with change:
+        st.button('Ubah Preferensi',on_click=start_edit,use_container_width=True)
+    if demo:
+        st.caption('Mode contoh: menggunakan katalog contoh dan urutan rating, belum menggunakan BPR.')
+        recs = demo_recommend(films,list(ss.favorites),k=10)
+    elif model is None:
+        st.warning('Model belum tersedia. Salin `item_embeddings.npy` dan `manifest.json` ke folder `model_artifacts/`.')
+        return
+    else:
+        if model.trained_sampler != 'adaptive':
+            st.caption(f"Model aktif menurut manifest: {model.trained_sampler}.")
+        try:
+            recs = model.recommend(sorted(ss.favorites),k=10)
+        except ValueError as e:
+            st.error(f'Rekomendasi tidak dapat dihitung: {e}')
+            return
+    grid(recs,'rec',10)
+
+
+
+def explore_page():
+    st.title("Jelajah Film")
+
+    search_col, genre_col = st.columns(
+        [3, 1],
+        gap="medium",
+        vertical_alignment="bottom",
+    )
+
+    with search_col:
+        selected_slug = st.selectbox(
+            "Cari film",
+            options=sorted(
+                slugs,
+                key=lambda s: title_with_year(s).casefold(),
+            ),
+            index=None,
+            format_func=title_with_year,
+            placeholder="Ketik judul film...",
+            key="explore_selected",
+            label_visibility="collapsed",
+        )
+
+    with genre_col:
+        all_genres = sorted({
+            g for row in films["genres"] for g in row
+        })
+
+        genre = st.selectbox(
+            "Genre",
+            ["Semua genre"] + all_genres,
+            label_visibility="collapsed",
+        )
+
+    if selected_slug is None:
+        subset = films
+    else:
+        subset = films[
+            films["film_slug"] == selected_slug
+        ]
+
+    if genre != "Semua genre":
+        subset = subset[
+            subset["genres"].map(
+                lambda gs: genre in gs
+            )
+        ]
+
+    st.caption(f"{len(subset):,} film")
+
+    grid(
+        subset,
+        "explore",
+        ss.explore_count,
+    )
+
+    if len(subset) > ss.explore_count:
+        if st.button("Tampilkan lagi"):
+            ss.explore_count += PAGE_SIZE
+            st.rerun()
+
+
+def saved_page(name: str, key: str):
+    st.title(name)
+    chosen = films[films['film_slug'].isin(ss[key])].sort_values('title')
+    if chosen.empty:
+        st.caption('Belum ada film yang disimpan.')
+    else:
+        st.caption(f'{len(chosen)} film')
+        grid(chosen,key,max(len(chosen),1))
+    if key == 'favorites' and len(ss.favorites) < 3:
+        st.caption('Pilih minimal 3 film favorit agar rekomendasi bisa dihitung.')
+
+
+
+def about_page():
+    st.title("Tentang Model")
+    st.caption(
+        "Cara kerja dan hasil evaluasi rekomendasi Cinematch."
+    )
+
+    manifest_path = (
+        ROOT / "model_artifacts" / "manifest.json"
+    )
+
+    manifest = (
+        json.loads(
+            manifest_path.read_text(encoding="utf-8")
+        )
+        if manifest_path.exists()
+        else {}
+    )
+
+    chosen = str(
+        manifest.get(
+            "sampling_selected_on_validation",
+            "adaptive",
+        )
+    ).lower()
+
+    configs = manifest.get("configs", {})
+    cfg = configs.get(chosen, {})
+
+    epochs = manifest.get("selected_epoch", {})
+    epoch = (
+        epochs.get(chosen, "-")
+        if isinstance(epochs, dict)
+        else epochs
+    )
+
+    # A. Data dan training
+    st.subheader("Data dan pelatihan")
+
+    dataset = [
+        ("Sumber data", "Letterboxd"),
+        (
+            "Pengguna training",
+            f"{manifest['n_users']:,}"
+            if manifest.get("n_users")
+            else "-",
+        ),
+        ("Film dalam model", f"{len(films):,}"),
+        (
+            "Metode",
+            "BPR-MF Rank-Adaptive"
+            if chosen == "adaptive"
+            else "BPR-MF Uniform",
+        ),
+        (
+            "Rating positif untuk training",
+            f"≥ {float(cfg['train_threshold']):g}"
+            if "train_threshold" in cfg
+            else "-",
+        ),
+        (
+            "Rating relevan untuk evaluasi",
+            f"≥ {float(manifest.get('ground_truth_positive_threshold', 4.0)):g}",
+        ),
+    ]
+
+    st.dataframe(
+        pd.DataFrame(
+            dataset,
+            columns=["Komponen", "Keterangan"],
+        ),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    with st.expander("Konfigurasi training"):
+        specs = [
+            (
+                "Dimensi embedding",
+                cfg.get(
+                    "dim",
+                    manifest.get("selected_dim", "-"),
+                ),
+            ),
+            ("Learning rate", cfg.get("lr", "-")),
+            ("Regularisasi", cfg.get("reg", "-")),
+            (
+                "Rank lambda",
+                cfg.get("rank_lambda", "-")
+                if chosen == "adaptive"
+                else "-",
+            ),
+            ("Epoch final", epoch),
+            (
+                "Pemisahan data",
+                "Holdout per pengguna: test 20%, "
+                "validation 10% dari train",
+            ),
+        ]
+
+        st.dataframe(
+            pd.DataFrame(
+                specs,
+                columns=["Parameter", "Nilai"],
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+    # B. Evaluasi test
+    test_path = (
+        ROOT / "model_artifacts" / "test_metrics.csv"
+    )
+
+    if test_path.exists():
+        try:
+            metrics = pd.read_csv(
+                test_path,
+                index_col=0,
+            )
+
+            metrics.index = metrics.index.astype(str)
+
+            def find_metric(keyword):
+                match = metrics.loc[
+                    metrics.index.str.contains(
+                        keyword,
+                        case=False,
+                        regex=False,
+                    )
+                ]
+                return match.iloc[0] if len(match) else None
+
+            adaptive = find_metric("adaptive")
+            uniform = find_metric("uniform")
+            popularity = find_metric("popularity")
+
+            st.subheader("Hasil evaluasi")
+
+            if adaptive is not None:
+                a, b = st.columns(2)
+
+                a.metric(
+                    "Recall@10",
+                    f"{adaptive['Recall@10']:.4f}",
+                )
+
+                b.metric(
+                    "NDCG@10",
+                    f"{adaptive['NDCG@10']:.4f}",
+                )
+
+                st.caption(
+                    "Test pengguna dengan histori "
+                    "interaksi pada training."
+                )
+
+            rows = []
+
+            for name, item in [
+                ("Popularity", popularity),
+                ("BPR Uniform", uniform),
+                ("BPR Rank-Adaptive", adaptive),
+            ]:
+                if item is not None:
+                    rows.append({
+                        "Model": name,
+                        "NDCG@10": float(
+                            item["NDCG@10"]
+                        ),
+                    })
+
+            if rows:
+                st.markdown(
+                    "**Perbandingan NDCG@10**"
+                )
+
+                st.bar_chart(
+                    pd.DataFrame(rows).set_index("Model"),
+                    horizontal=True,
+                    color="#71343D",
+                )
+
+        except (KeyError, ValueError, TypeError) as exc:
+            st.warning(
+                f"File metrik test perlu diperiksa: {exc}"
+            )
+
+    else:
+        st.caption(
+            "File test_metrics.csv belum tersedia."
+        )
+
+    # C. Evaluasi pengguna baru
+    cold_path = (
+        ROOT / "model_artifacts" / "cold_start_metrics.csv"
+    )
+
+    if cold_path.exists():
+        try:
+            cold = pd.read_csv(cold_path)
+
+            expected = {
+                "split",
+                "favorites",
+                "method",
+                "NDCG@10",
+            }
+
+            if expected.issubset(cold.columns):
+                sub = cold[
+                    (cold["split"] == "test")
+                    & (
+                        cold["method"].isin([
+                            "adapted_embedding",
+                            "mean_embedding",
+                            "popularity",
+                        ])
+                    )
+                ]
+
+                pivot = sub.pivot_table(
+                    index="favorites",
+                    columns="method",
+                    values="NDCG@10",
+                    aggfunc="mean",
+                )
+
+                if len(pivot):
+                    st.subheader("Pengguna baru")
+
+                    pivot = (
+                        pivot.rename(columns={
+                            "adapted_embedding": "BPR adaptasi",
+                            "mean_embedding": "BPR rata-rata",
+                            "popularity": "Popularity",
+                        })
+                        .reset_index()
+                        .rename(columns={
+                            "favorites": "Film favorit"
+                        })
+                    )
+
+                    st.dataframe(
+                        pivot.round(4),
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+
+                    st.caption(
+                        "Pengujian terpisah menggunakan "
+                        "3 dan 5 film favorit."
+                    )
+
+        except (ValueError, KeyError) as exc:
+            st.warning(
+                f"File evaluasi pengguna baru "
+                f"perlu diperiksa: {exc}"
+            )
+
+    st.caption(
+        "Hasil offline pada satu seed; "
+        "kestabilan antarseed belum diuji."
+    )
+
+
+# Header horizontal
+brand_col, spacer_col, nav_col = st.columns(
+    [2, 3, 5],
+    gap="small",
+    vertical_alignment="center",
+)
+
+with brand_col:
+    st.markdown(
+        '<div class="brand">Cinematch</div>',
+        unsafe_allow_html=True,
+    )
+
+with nav_col:
+    st.segmented_control(
+        "Navigasi",
+        NAV,
+        key="nav",
+        label_visibility="collapsed",
+        width="stretch",
+    )
+
+st.divider()
+
+if ss.nav == 'Rekomendasi':
+    recommendation_page()
+elif ss.nav == 'Jelajah':
+    explore_page()
+elif ss.nav == 'Favorit':
+    saved_page('Film Favorit','favorites')
+elif ss.nav == 'Watchlist':
+    saved_page('Watchlist','watchlist')
+else:
+    about_page()
