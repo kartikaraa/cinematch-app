@@ -21,16 +21,91 @@ import base64
 ROOT = Path(__file__).resolve().parent
 NAV = ('Rekomendasi','Jelajah','Favorit','Watchlist','Tentang Model')
 PAGE_SIZE = 15
+RATING_FILES = ('ratings.csv','ratings.parquet','interactions.csv','interactions.parquet','reviews.csv')
+FAV_FROM_USER_MAX = 10   # maks. film favorit yang diambil dari satu pengguna dataset
+FAV_MIN_RATING = 4.0     # rating minimal agar dianggap "disukai" (juga ambang relevan di test)
+EVAL_TEST_RATIO = 0.2    # porsi riwayat user yang disembunyikan sebagai test
+EVAL_SEED = 42
 
 st.set_page_config(page_title='Cinematch', page_icon='🎞️', layout='wide', initial_sidebar_state='collapsed')
 st.markdown(CSS, unsafe_allow_html=True)
+st.markdown("""
+<style>
+.cm-film-poster{position:relative}
+.cm-rank{position:absolute;top:8px;left:8px;z-index:2;min-width:28px;height:28px;
+  padding:0 8px;border-radius:14px;background:#71343D;color:#fff;font-weight:700;
+  font-size:.85rem;display:flex;align-items:center;justify-content:center;
+  box-shadow:0 2px 6px rgba(0,0,0,.35)}
+.cm-score{display:inline-flex;align-items:center;gap:6px;margin:6px 0 10px;padding:3px 11px;
+  border-radius:999px;background:rgba(113,52,61,.12);border:1px solid rgba(113,52,61,.28);
+  font-size:.78rem;color:#6b5b57}
+.cm-score b{color:#71343D;font-size:.92rem;font-weight:700}
+[data-testid="stBaseButton-primary"],button[kind="primary"]{color:#fff !important}
+[data-testid="stBaseButton-primary"] p,button[kind="primary"] p{color:#fff !important}
+</style>
+""", unsafe_allow_html=True)
 
 @st.cache_data(show_spinner=False)
 def catalog_data():
     return load_catalog(ROOT)
 
+@st.cache_data(show_spinner=False)
+def dataset_ratings():
+    """Rating pengguna dataset -> kolom user, film_slug, rating. None bila file tidak ditemukan."""
+    data_dir = ROOT/'data'
+    path = next((data_dir/n for n in RATING_FILES if (data_dir/n).is_file()), None)
+    if path is None:
+        return None
+    raw = pd.read_parquet(path) if path.suffix == '.parquet' else pd.read_csv(path)
+    cols = {c.lower(): c for c in raw.columns}
+    pick = lambda *names: next((cols[n] for n in names if n in cols), None)
+    ucol = pick('user_id','user','username','userid')
+    fcol = pick('film_slug','slug','film_index')
+    rcol = pick('rating','score')
+    if not (ucol and fcol and rcol):
+        return None
+    cat, _ = catalog_data()
+    out = raw[[ucol,fcol,rcol]].rename(columns={ucol:'user',fcol:'film',rcol:'rating'}).dropna()
+    if fcol.lower() == 'film_index':
+        out['film_slug'] = out['film'].map(dict(zip(cat['film_index'],cat['film_slug'])))
+    else:
+        out['film_slug'] = out['film'].astype(str)
+    out['rating'] = pd.to_numeric(out['rating'], errors='coerce')
+    out = out.dropna(subset=['film_slug','rating'])
+    out = out[out['film_slug'].isin(set(cat['film_slug']))]
+    return out[['user','film_slug','rating']]
+
+
+@st.cache_data(show_spinner=False)
+def eligible_users():
+    r = dataset_ratings()
+    if r is None:
+        return []
+    n_liked = r[r['rating'] >= FAV_MIN_RATING].groupby('user').size()
+    return sorted(n_liked[n_liked >= 3].index.tolist(), key=str)
+
+
+def user_favorites(user) -> list[str]:
+    r = dataset_ratings()
+    if r is None:
+        return []
+    d = r[(r['user'] == user) & (r['rating'] >= FAV_MIN_RATING)]
+    d = d.sort_values('rating', ascending=False, kind='stable')
+    return d['film_slug'].drop_duplicates().head(FAV_FROM_USER_MAX).tolist()
+
+
+def user_eval_split(user):
+    """Bagi riwayat satu user: 80% train, 20% test (acak, seed tetap)."""
+    r = dataset_ratings()
+    d = r[r['user'] == user].drop_duplicates('film_slug')
+    test = d.sample(frac=EVAL_TEST_RATIO, random_state=EVAL_SEED)
+    train = d.drop(test.index)
+    return train, test
+
+
 @st.cache_resource(show_spinner=False)
-def load_model():
+def load_model(bpr_stamp: float = 0.0):
+    # bpr_stamp = waktu modifikasi bpr.py, supaya cache model dibuang otomatis saat bpr.py berubah
     cat, demo = catalog_data()
     emb_file = ROOT/'model_artifacts'/'item_embeddings.npy'
     if demo or not emb_file.exists():
@@ -39,7 +114,7 @@ def load_model():
 
 try:
     films, demo = catalog_data()
-    model = load_model()
+    model = load_model((ROOT/'bpr.py').stat().st_mtime)
 except Exception as e:
     st.error(f'Data katalog atau model gagal dibaca: {e}')
     st.stop()
@@ -88,6 +163,15 @@ def start_edit():
     ss.editing = True
     ss.fav_input = [s for s in slugs if s in ss.favorites]
     ss.nav = 'Rekomendasi'
+
+
+def use_dataset_user():
+    user = ss.get('dataset_user')
+    if user is None:
+        return
+    favs = user_favorites(user)
+    if len(favs) >= 3:
+        ss.fav_input = favs
 
 
 def finish_setup():
@@ -151,7 +235,7 @@ def fetch_poster(url: str) -> bytes | None:
 
 
 
-def film_visual(f: pd.Series):
+def film_visual(f: pd.Series, rank: int | None = None, score: float | None = None):
     raw_url = f.get("poster_url")
 
     url = (
@@ -182,6 +266,10 @@ def film_visual(f: pd.Series):
             '</div>'
         )
 
+    rank_html = f'<div class="cm-rank">{int(rank)}</div>' if rank else ''
+    score_html = ''
+    if score is not None and pd.notna(score):
+        score_html = f'<div class="cm-score"><span>Skor</span><b>{float(score):.2f}</b></div>'
     title_html = (
         f'<div class="cm-film-title" style="min-height: 3.2rem;">'
         f'{title}</div>'
@@ -190,9 +278,9 @@ def film_visual(f: pd.Series):
         f"""
         <div class="cm-film-visual">
             <div class="cm-film-poster">
-                {poster_html}
+                {rank_html}{poster_html}
             </div>
-            {title_html}
+            {title_html}{score_html}
         </div>
         """,
         unsafe_allow_html=True,
@@ -259,12 +347,12 @@ def detail(f: pd.Series, key: str):
         }:
             st.write(synopsis)
 
-def film_card(f: pd.Series, context: str):
+def film_card(f: pd.Series, context: str, rank: int | None = None, score: float | None = None):
     slug = str(f["film_slug"])
 
     with st.container(key=f"cm_card_{context}_{slug}"):
 
-        film_visual(f)
+        film_visual(f, rank, score)
 
         with st.container(
             key=f"cm_actions_{context}_{slug}"
@@ -316,6 +404,7 @@ def grid(
     df: pd.DataFrame,
     context: str,
     count: int = 10,
+    numbered: bool = False,
 ):
     df = df.head(count)
 
@@ -328,9 +417,11 @@ def grid(
 
         batch = df.iloc[start:start + 5]
 
-        for col, (_, f) in zip(cols, batch.iterrows()):
+        for i, (col, (_, f)) in enumerate(zip(cols, batch.iterrows())):
             with col:
-                film_card(f, context)
+                film_card(f, context,
+                          rank=start + i + 1 if numbered else None,
+                          score=f['score'] if numbered and 'score' in f.index else None)
 
 
 def recommendation_page():
@@ -342,6 +433,18 @@ def recommendation_page():
         st.caption('Pilih minimal 3 film yang kamu suka')
         if 'fav_input' not in ss:
             ss.fav_input = [s for s in slugs if s in ss.favorites]
+        users = eligible_users()
+        if users:
+            with st.expander('Atau pakai preferensi pengguna dari dataset'):
+                u1,u2 = st.columns([3,1],vertical_alignment='bottom')
+                with u1:
+                    st.selectbox('Pengguna dataset',users,index=None,key='dataset_user',
+                                 placeholder='Pilih atau ketik ID pengguna...')
+                with u2:
+                    st.button('Pakai preferensi',on_click=use_dataset_user,use_container_width=True,
+                              disabled=ss.get('dataset_user') is None)
+                st.caption(f'Mengambil sampai {FAV_FROM_USER_MAX} film dengan rating ≥ {FAV_MIN_RATING:g} '
+                           'dari pengguna tersebut. Kamu masih bisa menambah atau menghapus film setelahnya.')
         selected = st.multiselect('Cari film', options=slugs,
                                   format_func=title_with_year,key='fav_input',
                                   placeholder='Ketik judul film...')
@@ -378,8 +481,77 @@ def recommendation_page():
         except ValueError as e:
             st.error(f'Rekomendasi tidak dapat dihitung: {e}')
             return
-    grid(recs,'rec',10)
+    if 'score' in recs.columns:
+        st.caption('Skor = nilai kecocokan dari model (makin tinggi makin cocok), bukan persentase.')
+    grid(recs,'rec',10,numbered=True)
 
+
+
+def eval_section():
+    st.divider()
+    st.subheader('Contoh evaluasi satu pengguna')
+    st.caption('Simulasi untuk satu pengguna dataset: sebagian riwayatnya disembunyikan (test), '
+               'lalu dicek apakah rekomendasi berhasil menemukannya.')
+    if demo or model is None:
+        st.warning('Halaman ini membutuhkan model BPR yang aktif (bukan mode contoh).')
+        return
+    users = eligible_users()
+    if not users:
+        st.info('File `data/ratings.csv` belum tersedia atau formatnya belum terbaca.')
+        return
+
+    c1, c2 = st.columns([3,1], vertical_alignment='bottom')
+    with c1:
+        user = st.selectbox('Pengguna dataset', users, key='eval_user')
+    with c2:
+        n_fav = st.selectbox('Film favorit dipakai', (3,5,10), index=1, key='eval_nfav')
+
+    train, test = user_eval_split(user)
+    relevant = set(test.loc[test['rating'] >= FAV_MIN_RATING, 'film_slug'])
+    fav = train[train['rating'] >= FAV_MIN_RATING].sort_values('rating', ascending=False, kind='stable')
+    fav_slugs = fav['film_slug'].head(n_fav).tolist()
+    if len(fav_slugs) < 3:
+        st.warning('Film favorit di data train user ini kurang dari 3. Coba pilih pengguna lain.')
+        return
+    if not relevant:
+        st.warning(f'User ini tidak punya film dengan rating ≥ {FAV_MIN_RATING:g} di test. Coba pengguna lain.')
+        return
+
+    try:
+        recs = model.recommend(fav_slugs, k=10, exclude_slugs=train['film_slug'].tolist())
+    except ValueError as e:
+        st.error(f'Rekomendasi tidak dapat dihitung: {e}')
+        return
+
+    hits = int(recs['film_slug'].isin(relevant).sum())
+    test_rating = dict(zip(test['film_slug'], test['rating']))
+    table = pd.DataFrame({
+        'Ranking': recs['rank'],
+        'Film': [display_title(r) for _, r in recs.iterrows()],
+        'Skor prediksi': recs['score'].round(4),
+        'Rating user (test)': recs['film_slug'].map(test_rating).map(lambda v: f'{v:g}' if pd.notna(v) else '-'),
+        'Ada di test set?': recs['film_slug'].isin(relevant).map({True: 'Ya', False: 'Tidak'}),
+    })
+
+    st.markdown(f'##### Contoh Top-{len(recs)} Rekomendasi (User {user})')
+    left, right = st.columns([2,5], gap='large')
+    with left:
+        st.markdown('**Profil Pengguna**')
+        st.caption(f'Train: {len(train)} film, Test: {len(test)} film '
+                   f'({len(relevant)} relevan, rating ≥ {FAV_MIN_RATING:g})')
+        st.markdown('**Film favorit (dipakai model)**')
+        for _, row in fav.head(n_fav).iterrows():
+            st.write(f"{title_with_year(row['film_slug'])} — ★ {row['rating']:g}")
+        st.metric('Hit', f'{hits} / {len(recs)}')
+        m1, m2 = st.columns(2)
+        m1.metric(f'Precision@{len(recs)}', f'{hits/len(recs):.2f}')
+        m2.metric(f'Recall@{len(recs)}', f'{hits/len(relevant):.2f}')
+    with right:
+        hl = lambda row: ['background-color: rgba(113,52,61,.22)' if row['Ada di test set?'] == 'Ya' else '' for _ in row]
+        st.dataframe(table.style.apply(hl, axis=1), hide_index=True, use_container_width=True)
+        st.caption('"Ya" berarti film itu ada di test set user dengan rating ≥ '
+                   f'{FAV_MIN_RATING:g}. Film yang ada di data train tidak ikut direkomendasikan. '
+                   f'Pembagian train/test acak (seed {EVAL_SEED}).')
 
 
 def explore_page():
@@ -720,6 +892,8 @@ def about_page():
         "Hasil offline pada satu seed; "
         "kestabilan antarseed belum diuji."
     )
+
+    eval_section()
 
 
 # Header horizontal

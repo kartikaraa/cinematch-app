@@ -32,7 +32,9 @@ class ColdStartBPR:
         self.trained_sampler = data.get('sampling_selected_on_validation','adaptive')
 
     def recommend(self, favorite_slugs: list[str], k: int = 10, seed: int = 42,
-                  steps: int = 100, lr: float = .05, reg: float = .001) -> pd.DataFrame:
+                  steps: int = 100, lr: float = .05, reg: float = .001,
+                  exclude_slugs: list[str] | None = None) -> pd.DataFrame:
+        """exclude_slugs: film yang tidak boleh direkomendasikan (mis. seluruh riwayat train user)."""
         slugs = list(dict.fromkeys(favorite_slugs))
         missing = set(slugs)-set(self.slug_to_index)
         if missing:
@@ -53,7 +55,10 @@ class ColdStartBPR:
                 p -= lr*grad
         scores = self.q@p
         scores[liked] = -np.inf
-        n = min(k,len(self.q)-len(liked))
+        if exclude_slugs:
+            ex = np.array([self.slug_to_index[x] for x in set(exclude_slugs) if x in self.slug_to_index],dtype=np.int64)
+            scores[ex] = -np.inf
+        n = min(k,int(np.isfinite(scores).sum()))
         top = np.argsort(-scores,kind='stable')[:n]
         return self.catalog.iloc[top].assign(score=scores[top],rank=range(1,n+1)).reset_index(drop=True)
 
