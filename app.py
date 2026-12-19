@@ -16,7 +16,6 @@ from PIL import Image, ImageOps
 from bpr import ColdStartBPR, demo_recommend
 from catalog import load_catalog
 from styles import CSS
-import base64
 
 ROOT = Path(__file__).resolve().parent
 NAV = ('Rekomendasi','Jelajah','Favorit','Watchlist','Tentang Model')
@@ -32,14 +31,28 @@ st.markdown(CSS, unsafe_allow_html=True)
 st.markdown("""
 <style>
 .cm-film-poster{position:relative}
+.cm-poster-fallback{position:absolute;inset:0;width:100%;height:100%;box-sizing:border-box}
+.cm-poster-background{position:absolute;inset:0;background-position:center;background-size:cover;background-repeat:no-repeat}
+.eval-favorites{list-style:none;padding:0;margin:.25rem 0 .75rem}
+.eval-favorites li{display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem;
+  padding:.42rem 0;border-bottom:1px solid var(--line);font-size:.84rem;line-height:1.35}
+.eval-favorites li:last-child{border-bottom:0}
+.eval-favorites-scroll{max-height:13rem;overflow-y:auto;padding-right:.35rem;
+  scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.eval-favorite-rating{flex-shrink:0;color:var(--wine);font-size:.8rem;font-weight:650}
+.st-key-eval_recommendation_table th.col_heading,
+.st-key-eval_recommendation_table th.col_heading *{
+  color:#7B8188 !important;text-align:center !important;justify-content:center !important}
+.st-key-eval_recommendation_table th.col_heading{background-color:#F7F8FA !important}
 .cm-rank{position:absolute;top:8px;left:8px;z-index:2;min-width:28px;height:28px;
   padding:0 8px;border-radius:14px;background:#71343D;color:#fff;font-weight:700;
   font-size:.85rem;display:flex;align-items:center;justify-content:center;
   box-shadow:0 2px 6px rgba(0,0,0,.35)}
-.cm-score{display:inline-flex;align-items:center;gap:6px;margin:6px 0 10px;padding:3px 11px;
+.cm-score{position:absolute;top:8px;right:8px;z-index:2;display:inline-flex;align-items:center;gap:6px;
+  box-sizing:border-box;height:28px;margin:0;padding:0 11px;
   border-radius:999px;background:rgba(113,52,61,.12);border:1px solid rgba(113,52,61,.28);
-  font-size:.78rem;color:#6b5b57}
-.cm-score b{color:#71343D;font-size:.92rem;font-weight:700}
+  font-size:.78rem;color:#fff}
+.cm-score b{color:#fff;font-size:.92rem;font-weight:700}
 [data-testid="stBaseButton-primary"],button[kind="primary"]{color:#fff !important}
 [data-testid="stBaseButton-primary"] p,button[kind="primary"] p{color:#fff !important}
 </style>
@@ -247,17 +260,12 @@ def film_visual(f: pd.Series, rank: int | None = None, score: float | None = Non
     if url.startswith("//"):
         url = "https:" + url
 
-    image_bytes = fetch_poster(url) if url else None
-
     title = html.escape(display_title(f))
-    if image_bytes is not None:
-        encoded = base64.b64encode(
-            image_bytes
-        ).decode("utf-8")
-
+    if url.startswith(("https://", "http://")):
         poster_html = (
-            f'<img src="data:image/jpeg;base64,{encoded}" '
-            f'alt="{html.escape(display_title(f), quote=True)}">'
+            f'<div class="poster-empty cm-poster-fallback"><span>{title}</span></div>'
+            f'<div class="cm-poster-background" '
+            f'style="background-image:url(&quot;{html.escape(url, quote=True)}&quot;)"></div>'
         )
     else:
         poster_html = (
@@ -278,9 +286,9 @@ def film_visual(f: pd.Series, rank: int | None = None, score: float | None = Non
         f"""
         <div class="cm-film-visual">
             <div class="cm-film-poster">
-                {rank_html}{poster_html}
+                {rank_html}{poster_html}{score_html}
             </div>
-            {title_html}{score_html}
+            {title_html}
         </div>
         """,
         unsafe_allow_html=True,
@@ -313,7 +321,7 @@ def poster(f: pd.Series):
 
 
 def detail(f: pd.Series, key: str):
-    with st.popover("ⓘ", use_container_width=True):
+    with st.popover("ⓘ", width="stretch"):
         st.markdown(f'### {html.escape(display_title(f))}')
         subtitle = ""
         if pd.notna(f["mean_rating"]):
@@ -371,7 +379,7 @@ def film_card(f: pd.Series, context: str, rank: int | None = None, score: float 
                     on_click=toggle,
                     args=("favorites", slug),
                     type="secondary",
-                    use_container_width=True,
+                    width="stretch",
                     help=(
                         "Hapus dari Favorit"
                         if is_favorite
@@ -388,7 +396,7 @@ def film_card(f: pd.Series, context: str, rank: int | None = None, score: float 
                     on_click=toggle,
                     args=("watchlist", slug),
                     type="secondary",
-                    use_container_width=True,
+                    width="stretch",
                     help=(
                         "Hapus dari Watchlist"
                         if is_watchlisted
@@ -441,7 +449,7 @@ def recommendation_page():
                     st.selectbox('Pengguna dataset',users,index=None,key='dataset_user',
                                  placeholder='Pilih atau ketik ID pengguna...')
                 with u2:
-                    st.button('Pakai preferensi',on_click=use_dataset_user,use_container_width=True,
+                    st.button('Pakai preferensi',on_click=use_dataset_user,width='stretch',
                               disabled=ss.get('dataset_user') is None)
                 st.caption(f'Mengambil sampai {FAV_FROM_USER_MAX} film dengan rating ≥ {FAV_MIN_RATING:g} '
                            'dari pengguna tersebut. Kamu masih bisa menambah atau menghapus film setelahnya.')
@@ -452,7 +460,7 @@ def recommendation_page():
         a,b = st.columns([1,4])
         with a:
             st.button('Lihat Rekomendasi' if not ss.setup_done else 'Simpan Preferensi',
-                      type='primary',use_container_width=True,disabled=len(selected)<3,
+                      type='primary',width='stretch',disabled=len(selected)<3,
                       on_click=finish_setup)
         if ss.setup_done:
             with b:
@@ -464,9 +472,9 @@ def recommendation_page():
     head, change = st.columns([4,1],vertical_alignment='center')
     with head:
         st.title('Rekomendasi untukmu')
-        st.caption('Berdasarkan film yang kamu sukai.')
+        st.caption('Berdasarkan film yang kamu sukai. Skor = nilai kecocokan dari model (makin tinggi makin cocok)')
     with change:
-        st.button('Ubah Preferensi',on_click=start_edit,use_container_width=True)
+        st.button('Ubah Preferensi',on_click=start_edit,width='stretch')
     if demo:
         st.caption('Mode contoh: menggunakan katalog contoh dan urutan rating, belum menggunakan BPR.')
         recs = demo_recommend(films,list(ss.favorites),k=10)
@@ -481,17 +489,11 @@ def recommendation_page():
         except ValueError as e:
             st.error(f'Rekomendasi tidak dapat dihitung: {e}')
             return
-    if 'score' in recs.columns:
-        st.caption('Skor = nilai kecocokan dari model (makin tinggi makin cocok), bukan persentase.')
     grid(recs,'rec',10,numbered=True)
-
-
+    
 
 def eval_section():
-    st.divider()
     st.subheader('Contoh evaluasi satu pengguna')
-    st.caption('Simulasi untuk satu pengguna dataset: sebagian riwayatnya disembunyikan (test), '
-               'lalu dicek apakah rekomendasi berhasil menemukannya.')
     if demo or model is None:
         st.warning('Halaman ini membutuhkan model BPR yang aktif (bukan mode contoh).')
         return
@@ -500,10 +502,19 @@ def eval_section():
         st.info('File `data/ratings.csv` belum tersedia atau formatnya belum terbaca.')
         return
 
-    c1, c2 = st.columns([3,1], vertical_alignment='bottom')
-    with c1:
+    description_col, user_col, favorites_col = st.columns(
+        [4.5, 3.5, 1.9],
+        gap='medium',
+        vertical_alignment='top',
+    )
+    with description_col:
+        st.caption(
+            'Simulasi untuk satu pengguna dataset: sebagian riwayatnya '
+            'disembunyikan (test), lalu dicek apakah rekomendasi berhasil menemukannya.'
+        )
+    with user_col:
         user = st.selectbox('Pengguna dataset', users, key='eval_user')
-    with c2:
+    with favorites_col:
         n_fav = st.selectbox('Film favorit dipakai', (3,5,10), index=1, key='eval_nfav')
 
     train, test = user_eval_split(user)
@@ -528,27 +539,74 @@ def eval_section():
     table = pd.DataFrame({
         'Ranking': recs['rank'],
         'Film': [display_title(r) for _, r in recs.iterrows()],
-        'Skor prediksi': recs['score'].round(4),
-        'Rating user (test)': recs['film_slug'].map(test_rating).map(lambda v: f'{v:g}' if pd.notna(v) else '-'),
-        'Ada di test set?': recs['film_slug'].isin(relevant).map({True: 'Ya', False: 'Tidak'}),
+        'Skor': recs['score'].round(4),
+        'Rating test': recs['film_slug'].map(test_rating).map(
+            lambda v: f'{v:g}' if pd.notna(v) else '\u2010'
+        ),
+        'Relevan?': recs['film_slug'].isin(relevant).map({True: 'Ya', False: 'Tidak'}),
     })
 
-    st.markdown(f'##### Contoh Top-{len(recs)} Rekomendasi (User {user})')
-    left, right = st.columns([2,5], gap='large')
+    st.markdown(f'**Contoh Top-{len(recs)} Rekomendasi (User {user})**')
+    left, right = st.columns([2,5], gap='medium')
     with left:
-        st.markdown('**Profil Pengguna**')
-        st.caption(f'Train: {len(train)} film, Test: {len(test)} film '
-                   f'({len(relevant)} relevan, rating ≥ {FAV_MIN_RATING:g})')
-        st.markdown('**Film favorit (dipakai model)**')
-        for _, row in fav.head(n_fav).iterrows():
-            st.write(f"{title_with_year(row['film_slug'])} — ★ {row['rating']:g}")
-        st.metric('Hit', f'{hits} / {len(recs)}')
-        m1, m2 = st.columns(2)
-        m1.metric(f'Precision@{len(recs)}', f'{hits/len(recs):.2f}')
-        m2.metric(f'Recall@{len(recs)}', f'{hits/len(relevant):.2f}')
+        with st.container(border=True):
+            st.markdown('**Profil pengguna**')
+            st.caption(
+                f'Train: {len(train)} · Test: {len(test)} · '
+                f'Relevan: {len(relevant)} (rating ≥ {FAV_MIN_RATING:g})'
+            )
+            st.markdown('**Favorit yang dipakai model**')
+            favorite_items = ''.join(
+                '<li>'
+                f'<span>{html.escape(title_with_year(row["film_slug"]))}</span>'
+                f'<span class="eval-favorite-rating">★ {row["rating"]:g}</span>'
+                '</li>'
+                for _, row in fav.head(n_fav).iterrows()
+            )
+            favorite_list_class = (
+                'eval-favorites eval-favorites-scroll'
+                if n_fav == 10
+                else 'eval-favorites'
+            )
+            st.markdown(
+                f'<ul class="{favorite_list_class}">{favorite_items}</ul>',
+                unsafe_allow_html=True,
+            )
+            st.metric('Hit', f'{hits} / {len(recs)}')
+            m1, m2 = st.columns(2)
+            m1.metric(f'Precision@{len(recs)}', f'{hits/len(recs):.2f}')
+            m2.metric(f'Recall@{len(recs)}', f'{hits/len(relevant):.2f}')
     with right:
-        hl = lambda row: ['background-color: rgba(113,52,61,.22)' if row['Ada di test set?'] == 'Ya' else '' for _ in row]
-        st.dataframe(table.style.apply(hl, axis=1), hide_index=True, use_container_width=True)
+        hl = lambda row: ['background-color: rgba(113,52,61,.22)' if row['Relevan?'] == 'Ya' else '' for _ in row]
+        styled_table = (
+            table.style
+            .apply(hl, axis=1)
+            .format({'Skor': '{:.3f}'})
+            .hide(axis='index')
+            .set_table_styles([
+                {
+                    'selector': 'th.col_heading',
+                    'props': [
+                        ('font-size', '.78rem'),
+                        ('font-weight', '500'),
+                        ('color', '#7B8188'),
+                        ('background-color', '#F7F8FA'),
+                        ('text-align', 'center !important'),
+                        ('padding', '.45rem .55rem'),
+                        ('white-space', 'nowrap'),
+                    ],
+                },
+                {
+                    'selector': 'td',
+                    'props': [
+                        ('font-size', '.82rem'),
+                        ('padding', '.42rem .55rem'),
+                    ],
+                },
+            ])
+        )
+        with st.container(key='eval_recommendation_table'):
+            st.table(styled_table)
         st.caption('"Ya" berarti film itu ada di test set user dengan rating ≥ '
                    f'{FAV_MIN_RATING:g}. Film yang ada di data train tidak ikut direkomendasikan. '
                    f'Pembagian train/test acak (seed {EVAL_SEED}).')
@@ -700,7 +758,7 @@ def about_page():
             columns=["Komponen", "Keterangan"],
         ),
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
 
     with st.expander("Konfigurasi training"):
@@ -728,13 +786,15 @@ def about_page():
             ),
         ]
 
+        specs_df = pd.DataFrame(
+            specs,
+            columns=["Parameter", "Nilai"],
+        )
+        specs_df["Nilai"] = specs_df["Nilai"].map(str)
         st.dataframe(
-            pd.DataFrame(
-                specs,
-                columns=["Parameter", "Nilai"],
-            ),
+            specs_df,
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
 
     # B. Evaluasi test
@@ -874,12 +934,11 @@ def about_page():
                     st.dataframe(
                         pivot.round(4),
                         hide_index=True,
-                        use_container_width=True,
+                        width="stretch",
                     )
 
                     st.caption(
-                        "Pengujian terpisah menggunakan "
-                        "3 dan 5 film favorit."
+                        "Pengujian terpisah menggunakan 3 dan 5 film favorit. Hanya diuji pada satu seed."
                     )
 
         except (ValueError, KeyError) as exc:
@@ -887,11 +946,6 @@ def about_page():
                 f"File evaluasi pengguna baru "
                 f"perlu diperiksa: {exc}"
             )
-
-    st.caption(
-        "Hasil offline pada satu seed; "
-        "kestabilan antarseed belum diuji."
-    )
 
     eval_section()
 

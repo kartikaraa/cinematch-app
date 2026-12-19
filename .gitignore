@@ -1,5 +1,6 @@
 data/*
 !data/catalog_app.parquet
+!data/ratings.csv
 
 __pycache__/
 *.pyc
