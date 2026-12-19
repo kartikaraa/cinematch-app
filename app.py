@@ -42,8 +42,8 @@ st.markdown("""
 .eval-favorite-rating{flex-shrink:0;color:var(--wine);font-size:.8rem;font-weight:650}
 .st-key-eval_recommendation_table th.col_heading,
 .st-key-eval_recommendation_table th.col_heading *{
-  color:#7B8188 !important;text-align:center !important;justify-content:center !important}
-.st-key-eval_recommendation_table th.col_heading{background-color:#F7F8FA !important}
+  color:var(--muted) !important;text-align:center !important;justify-content:center !important}
+.st-key-eval_recommendation_table th.col_heading{background-color:var(--surface) !important}
 .cm-rank{position:absolute;top:8px;left:8px;z-index:2;min-width:28px;height:28px;
   padding:0 8px;border-radius:14px;background:#71343D;color:#fff;font-weight:700;
   font-size:.85rem;display:flex;align-items:center;justify-content:center;
@@ -589,8 +589,8 @@ def eval_section():
                     'props': [
                         ('font-size', '.78rem'),
                         ('font-weight', '500'),
-                        ('color', '#7B8188'),
-                        ('background-color', '#F7F8FA'),
+                        ('color', 'var(--muted)'),
+                        ('background-color', 'var(--surface)'),
                         ('text-align', 'center !important'),
                         ('padding', '.45rem .55rem'),
                         ('white-space', 'nowrap'),
